@@ -1,4 +1,8 @@
 
+> **Note:** This is a fork maintained for the [Logos](https://github.com/PsychQuant/logos) project. The `logos-renderer-base` branch is pinned to upstream `v1.13.0` (last known-good stable release). Renderer modifications happen on derivative branches like `logos-renderer-frame-loop` and merge back here.
+>
+> For the original library, see [migueldeicaza/SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
+
 SwiftTerm
 =========
 
