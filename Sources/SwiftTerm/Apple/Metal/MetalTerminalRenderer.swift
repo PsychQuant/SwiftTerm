@@ -94,6 +94,8 @@ struct RowDrawBuffers {
 }
 
 struct RowCacheEntry {
+    var lineRef: BufferLine
+    var generation: UInt64
     var data: RowDrawData?
     var buffers: RowDrawBuffers?
 }
@@ -204,8 +206,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
     private var rowCache: [Int: RowCacheEntry] = [:]
     private var cacheBufferingMode: MetalBufferingMode?
     private var cacheSignature: CacheSignature?
-    private var atlasResetDuringBuild = false
-    private var atlasResetHandled = false
+    private var atlasInvalidatedDuringBuild = false
     private var cursorBlinkTimer: Timer?
     private var cursorBlinkOn = true
     private let frameSemaphore = DispatchSemaphore(value: 1)
@@ -235,8 +236,12 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             throw MetalError.commandQueueUnavailable
         }
         self.commandQueue = commandQueue
-        guard let grayscaleAtlas = GlyphAtlas(device: device, format: .grayscale),
-              let colorAtlas = GlyphAtlas(device: device, format: .bgra) else {
+        guard let grayscaleAtlas = GlyphAtlas(device: device,
+                                              maxSize: GlyphAtlas.recommendedMaxSize(device: device, format: .grayscale),
+                                              format: .grayscale),
+              let colorAtlas = GlyphAtlas(device: device,
+                                          maxSize: GlyphAtlas.recommendedMaxSize(device: device, format: .bgra),
+                                          format: .bgra) else {
             throw MetalError.atlasUnavailable
         }
         self.grayscaleAtlas = grayscaleAtlas
@@ -321,7 +326,15 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             frameSemaphore.signal()
             return
         }
+#if os(macOS)
+        rasterizer.fontSmoothing = terminalView.fontSmoothing
+        let scale = terminalView.metalRenderingScaleFactor()
+        if let layer = view.layer, layer.contentsScale != scale {
+            layer.contentsScale = scale
+        }
+#else
         let scale = terminalView.backingScaleFactor()
+#endif
         view.drawableSize = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
         let cursorStyle = terminalView.terminal.options.cursorStyle
         let shouldBlink = isBlinkStyle(cursorStyle) && !terminalView.terminal.cursorHidden
@@ -543,7 +556,42 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         return needsRedraw
     }
 
+    /// Worst case before the working set is stable: a few grows
+    /// (1024 -> ... -> maxSize) can invalidate passes, then one reset, and
+    /// finally one frozen pass that is guaranteed not to invalidate.
+    private static let maxAtlasRebuildPasses = 5
+
     private func buildDrawData(scale: CGFloat) -> DrawData {
+        defer {
+            grayscaleAtlas.frozen = false
+            colorAtlas.frozen = false
+        }
+        var attempt = 0
+        while true {
+            if attempt == Self.maxAtlasRebuildPasses {
+                // Final pass: no grow/reset allowed. Glyphs that do not fit
+                // are skipped (rendered blank) instead of invalidating the
+                // regions this pass has already referenced.
+                GlyphAtlas.log.fault("glyph working set exceeds max atlas capacity; some glyphs will be skipped this frame")
+                grayscaleAtlas.frozen = true
+                colorAtlas.frozen = true
+            }
+            atlasInvalidatedDuringBuild = false
+            let result = buildDrawDataPass(scale: scale)
+            if !atlasInvalidatedDuringBuild || attempt >= Self.maxAtlasRebuildPasses {
+                return result
+            }
+            // The invalidation site flushed the caches, but the row being
+            // built when it struck mixes pre- and post-invalidation UVs and
+            // was cached after the flush along with the rows that followed.
+            // Drop them all so the retry pass rebuilds every row.
+            rowCache.removeAll()
+            attempt += 1
+            GlyphAtlas.log.info("glyph atlas changed during frame build; rebuild pass \(attempt)/\(Self.maxAtlasRebuildPasses)")
+        }
+    }
+
+    private func buildDrawDataPass(scale: CGFloat) -> DrawData {
         guard let terminalView = terminalView else {
 #if DEBUG
             debugRowsRebuilt = 0
@@ -555,7 +603,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                             cursorGlyphVerticesGray: [],
                             cursorGlyphVerticesColor: [])
         }
-        atlasResetDuringBuild = false
         pruneKittyTextureCache()
         let buffer = terminalView.terminal.displayBuffer
         let cellWidth = terminalView.cellDimension.width
@@ -644,10 +691,16 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         var rebuiltRows = 0
         var cachedRows = 0
         for row in visibleRange {
+            let line = buffer.lines[row]
+            let lineGeneration = line.generation
             var entry = rowCache[row]
+            // Cache is valid only when the absolute row still maps to the same
+            // BufferLine instance (scrolls rotate refs in the CircularList) and
+            // that line has not been mutated since we cached its draw data.
+            let cacheValid = entry?.lineRef === line && entry?.generation == lineGeneration
             let needsRebuild = needsFullRebuild ||
                 (rebuildRange?.contains(row) ?? false) ||
-                entry == nil ||
+                !cacheValid ||
                 (bufferingMode == .perFrameAggregated && entry?.data == nil)
             let rowBuffers: RowDrawBuffers?
             let rowData: RowDrawData
@@ -662,7 +715,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                                            scale: scale,
                                            virtualPlacementsByImageId: virtualPlacementsByImageId)
                 let buffers = bufferingMode == .perRowPersistent ? makeRowBuffers(from: rowData) : nil
-                entry = RowCacheEntry(data: rowData, buffers: buffers)
+                entry = RowCacheEntry(lineRef: line, generation: lineGeneration, data: rowData, buffers: buffers)
                 rowCache[row] = entry
                 rowBuffers = buffers
                 rebuiltRows += 1
@@ -677,7 +730,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                                                           scale: scale,
                                                           virtualPlacementsByImageId: virtualPlacementsByImageId)
                 if cached.data == nil {
-                    entry = RowCacheEntry(data: rowData, buffers: cached.buffers)
+                    entry = RowCacheEntry(lineRef: line, generation: lineGeneration, data: rowData, buffers: cached.buffers)
                     rowCache[row] = entry
                 }
                 if bufferingMode == .perRowPersistent {
@@ -704,7 +757,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                                            scale: scale,
                                            virtualPlacementsByImageId: virtualPlacementsByImageId)
                 let buffers = bufferingMode == .perRowPersistent ? makeRowBuffers(from: rowData) : nil
-                entry = RowCacheEntry(data: rowData, buffers: buffers)
+                entry = RowCacheEntry(lineRef: line, generation: lineGeneration, data: rowData, buffers: buffers)
                 rowCache[row] = entry
                 rowBuffers = buffers
                 rebuiltRows += 1
@@ -740,18 +793,11 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                                              firstRow: firstRow,
                                              lastRow: lastRow)
 
-        let result = DrawData(rows: rows,
-                              frame: frameData,
-                              cursorColorVertices: cursorData.colorVertices,
-                              cursorGlyphVerticesGray: cursorData.glyphVerticesGray,
-                              cursorGlyphVerticesColor: cursorData.glyphVerticesColor)
-        if atlasResetDuringBuild && !atlasResetHandled {
-            atlasResetHandled = true
-            rowCache.removeAll()
-            return buildDrawData(scale: scale)
-        }
-        atlasResetHandled = false
-        return result
+        return DrawData(rows: rows,
+                        frame: frameData,
+                        cursorColorVertices: cursorData.colorVertices,
+                        cursorGlyphVerticesGray: cursorData.glyphVerticesGray,
+                        cursorGlyphVerticesColor: cursorData.glyphVerticesColor)
     }
 
     private func intersect(_ range: ClosedRange<Int>?, _ other: ClosedRange<Int>) -> ClosedRange<Int>? {
@@ -1013,7 +1059,19 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                             let y0 = lineOriginPx.y
                             var x1 = lineOriginPx.x + (CGFloat(startColumn + columnSpan) * cellWidthPx)
                             if endColumn >= buffer.cols {
-                                x1 = lineOriginPx.x + viewWidthPx
+                                if backgroundColor == terminalView.nativeBackgroundColor {
+                                    x1 = lineOriginPx.x + viewWidthPx
+                                } else {
+                                    let marginX0 = x1
+                                    let marginX1 = lineOriginPx.x + viewWidthPx
+                                    if marginX1 > marginX0 {
+                                        let (mx0, my0, mx1, my1) = transformRect(x0: marginX0, y0: y0, x1: marginX1, y1: lineOriginPx.y + cellHeightPx)
+                                        if let mClipped = self.clipRect(mx0, my0, mx1, my1, clipRect) {
+                                            let defaultBg = colorToSIMD(terminalView.nativeBackgroundColor)
+                                            backgroundCells.append(makeColorCell(x0: mClipped.0, y0: mClipped.1, x1: mClipped.2, y1: mClipped.3, color: defaultBg))
+                                        }
+                                    }
+                                }
                             }
                             let y1 = lineOriginPx.y + cellHeightPx
                             let (tx0, ty0, tx1, ty1) = transformRect(x0: x0, y0: y0, x1: x1, y1: y1)
@@ -1134,12 +1192,11 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 let runFont = runAttributes[.font] as? TTFont ?? terminalView.fontSet.normal
                 let ctFont = runFont as CTFont
                 let startColumn = shaped.segment.column + (processedGlyphs * shaped.segment.columnWidth)
-                let baseX = lineOrigin.x + (cellWidth * CGFloat(startColumn))
-                let xOffset = baseX - run.shaperRun.firstX
 
                 let textColor = runAttributes[.foregroundColor] as? TTColor ?? terminalView.nativeForegroundColor
                 let textColorSIMD = colorToSIMD(textColor)
 
+                var drawnGlyphsInRun = 0
                 for glyphRun in run.shaperRun.glyphRuns {
                     let scaledFont = scaledFontFor(font: glyphRun.font, scale: scale)
                     for i in 0..<glyphRun.glyphs.count {
@@ -1151,15 +1208,26 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                             continue
                         }
                         let ctPos = glyphRun.positions[i]
-                        let basePos = CGPoint(x: ctPos.x + xOffset,
-                                              y: lineOrigin.y + yOffset + ctPos.y)
-                        let pxX = basePos.x * scale + entry.bearing.x
-                        let pxY = basePos.y * scale + entry.bearing.y
+                        let glyphColumn = startColumn + ((drawnGlyphsInRun + i) * shaped.segment.columnWidth)
+                        // Center full-width (CJK) and substituted glyphs within
+                        // their multi-cell slot instead of pinning them to the
+                        // cell's left edge, mirroring the CoreGraphics path. The
+                        // decoration loops below keep using the grid column, so
+                        // underlines/strikethroughs stay cell-aligned.
+                        let fit = shaped.segment.columnWidth >= 2
+                            ? terminalView.glyphSlotFit(font: glyphRun.font,
+                                                        glyph: glyph,
+                                                        columnWidth: shaped.segment.columnWidth)
+                            : GlyphSlotFit.identity
+                        let basePos = CGPoint(x: lineOrigin.x + (cellWidth * CGFloat(glyphColumn)) + fit.dx,
+                                              y: lineOrigin.y + yOffset + ctPos.y + fit.dy)
+                        let pxX = basePos.x * scale + entry.bearing.x * fit.scale
+                        let pxY = basePos.y * scale + entry.bearing.y * fit.scale
 
                         let x0 = pxX
                         let y0 = pxY
-                        let x1 = pxX + entry.size.width
-                        let y1 = pxY + entry.size.height
+                        let x1 = pxX + entry.size.width * fit.scale
+                        let y1 = pxY + entry.size.height * fit.scale
                         let (tx0, ty0, tx1, ty1) = transformRect(x0: x0, y0: y0, x1: x1, y1: y1)
 
                         let atlasSize = entry.atlasKind == .color ? colorAtlas.size : grayscaleAtlas.size
@@ -1187,6 +1255,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                             }
                         }
                     }
+                    drawnGlyphsInRun += glyphRun.glyphs.count
                 }
 
                 if let rawStyle = runAttributes[.underlineStyle] as? Int,
@@ -1197,8 +1266,9 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                     let thickness = underlineThickness * scale
                     let segmentStyle: UnderlineStyle = underlineStyle == .double ? .single : underlineStyle
 
-                    for ctPos in run.shaperRun.positions {
-                        let basePos = CGPoint(x: ctPos.x + xOffset,
+                    for (glyphIndex, ctPos) in run.shaperRun.positions.enumerated() {
+                        let glyphColumn = startColumn + (glyphIndex * shaped.segment.columnWidth)
+                        let basePos = CGPoint(x: lineOrigin.x + (cellWidth * CGFloat(glyphColumn)),
                                               y: lineOrigin.y + yOffset + ctPos.y)
                         let x0 = basePos.x * scale
                         let x1 = (basePos.x + decorationCellWidth) * scale
@@ -1248,8 +1318,9 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                     let strikeThickness = max(round(scale * CTFontGetUnderlineThickness(ctFont)) / scale, 0.5)
                     let strikePosition = (CTFontGetXHeight(ctFont) + strikeThickness) * 0.5
 
-                    for ctPos in run.shaperRun.positions {
-                        let basePos = CGPoint(x: ctPos.x + xOffset,
+                    for (glyphIndex, ctPos) in run.shaperRun.positions.enumerated() {
+                        let glyphColumn = startColumn + (glyphIndex * shaped.segment.columnWidth)
+                        let basePos = CGPoint(x: lineOrigin.x + (cellWidth * CGFloat(glyphColumn)),
                                               y: lineOrigin.y + yOffset + ctPos.y)
                         let x0 = basePos.x * scale
                         let x1 = (basePos.x + decorationCellWidth) * scale
@@ -1384,6 +1455,24 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         return shapedSegments
     }
 
+    /// Reacts to a grow or reset that `ensureRegion` performed on `atlas`.
+    /// A reset invalidates every previously issued region, so all glyph
+    /// caches must go. A grow preserves pixel coordinates, so glyph entries
+    /// stay valid; only UVs already normalized against the old atlas size
+    /// (the row caches, and rows emitted earlier in this build pass) are
+    /// stale. Either way the current build pass must be redone.
+    private func handleAtlasChange(_ atlas: GlyphAtlas, previousSize: Int) {
+        if atlas.didReset {
+            glyphCache.removeAll()
+            customGlyphCache.removeAll()
+            rowCache.removeAll()
+            atlasInvalidatedDuringBuild = true
+        } else if atlas.size != previousSize {
+            rowCache.removeAll()
+            atlasInvalidatedDuringBuild = true
+        }
+    }
+
     private func glyphEntry(for font: CTFont, glyph: CGGlyph) -> GlyphEntry? {
         let key = GlyphKey(fontName: CTFontCopyPostScriptName(font) as String,
                            size: CTFontGetSize(font),
@@ -1397,14 +1486,10 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let atlasKind: GlyphAtlasKind = bitmap.isColor ? .color : .grayscale
         let atlas = atlasKind == .color ? colorAtlas : grayscaleAtlas
         let previousSize = atlas.size
-        guard let region = atlas.ensureRegion(width: bitmap.width, height: bitmap.height) else {
+        let maybeRegion = atlas.ensureRegion(width: bitmap.width, height: bitmap.height)
+        handleAtlasChange(atlas, previousSize: previousSize)
+        guard let region = maybeRegion else {
             return nil
-        }
-        if atlas.size != previousSize || atlas.didReset {
-            glyphCache.removeAll()
-            rowCache.removeAll()
-            customGlyphCache.removeAll()
-            atlasResetDuringBuild = true
         }
         atlas.write(region: region, pixels: bitmap.pixels, width: bitmap.width, height: bitmap.height)
         let entry = GlyphEntry(region: region,
@@ -1471,14 +1556,10 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             return nil
         }
         let previousSize = grayscaleAtlas.size
-        guard let region = grayscaleAtlas.ensureRegion(width: bitmap.width, height: bitmap.height) else {
+        let maybeRegion = grayscaleAtlas.ensureRegion(width: bitmap.width, height: bitmap.height)
+        handleAtlasChange(grayscaleAtlas, previousSize: previousSize)
+        guard let region = maybeRegion else {
             return nil
-        }
-        if grayscaleAtlas.size != previousSize || grayscaleAtlas.didReset {
-            glyphCache.removeAll()
-            rowCache.removeAll()
-            customGlyphCache.removeAll()
-            atlasResetDuringBuild = true
         }
         grayscaleAtlas.write(region: region,
                              pixels: bitmap.pixels,
@@ -1678,7 +1759,22 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         }
 
         private func alignedLength(_ length: Int) -> Int {
-            return ((length + alignment - 1) / alignment) * alignment
+            // Round up to a coarse power-of-two size class. Exact-length
+            // buckets never match again when the number of drawn cells
+            // changes every frame (e.g. htop), so the pool would retain
+            // up to maxBuffersPerSize buffers per distinct length and grow
+            // without bound. Size classes keep the bucket count small and
+            // make recycled buffers actually reusable.
+            let aligned = ((length + alignment - 1) / alignment) * alignment
+            let minimumClass = 4096
+            if aligned <= minimumClass {
+                return minimumClass
+            }
+            var size = minimumClass
+            while size < aligned {
+                size *= 2
+            }
+            return size
         }
 
         private func dequeue(length: Int) -> MTLBuffer? {
@@ -1722,7 +1818,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let glyphRuns: [ShaperGlyphRun]
         let positions: [CGPoint]
         let glyphCount: Int
-        let firstX: CGFloat
     }
 
     private struct ShapedRun {
@@ -1763,9 +1858,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
 
             var glyphRuns: [ShaperGlyphRun] = []
             var positions: [CGPoint] = []
-            var firstX: CGFloat = 0
-            var hasFirstX = false
-
             for run in runs {
                 let count = CTRunGetGlyphCount(run)
                 if count == 0 {
@@ -1784,18 +1876,13 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 }
                 var runPositions = [CGPoint](repeating: .zero, count: count)
                 CTRunGetPositions(run, CFRange(), &runPositions)
-                if let first = runPositions.first, !hasFirstX {
-                    firstX = first.x
-                    hasFirstX = true
-                }
                 glyphRuns.append(ShaperGlyphRun(font: runFont, glyphs: glyphs, positions: runPositions))
                 positions.append(contentsOf: runPositions)
             }
 
             let result = ShaperRun(glyphRuns: glyphRuns,
                                    positions: positions,
-                                   glyphCount: positions.count,
-                                   firstX: firstX)
+                                   glyphCount: positions.count)
             insert(key: key, run: result)
             return result
         }
@@ -2068,10 +2155,14 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let cellWidthPx = cellWidth * scale
         let cellHeightPx = cellHeight * scale
         let doublePosition: CGFloat = buffer.lines[cursorRow].renderMode == .single ? 1.0 : 2.0
+        // Span the cursor across the full character so a block/underline cursor
+        // covers a full-width (CJK) glyph instead of only its left half, matching
+        // the CoreGraphics caret.
+        let cursorColumnWidth = CGFloat(max(1, Int(buffer.lines[cursorRow][buffer.x].width)))
 
         let x0 = lineOriginPx.x + CGFloat(buffer.x) * cellWidthPx * doublePosition
         let y0 = lineOriginPx.y
-        let x1 = x0 + cellWidthPx
+        let x1 = x0 + cellWidthPx * doublePosition * cursorColumnWidth
         let y1 = y0 + cellHeightPx
 
         #if os(macOS)
@@ -2140,14 +2231,13 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         let attributes = terminalView.getAttributedValue(charData.attribute,
                                                          usingFg: terminalView.caretColor,
                                                          andBg: caretTextColor) ?? [.font: terminalView.fontSet.normal]
-        let attributedString = NSAttributedString(string: String(charData.getCharacter()), attributes: attributes)
+        let attributedString = NSAttributedString(string: UnicodeUtil.textPresentationAdjusted(charData.getCharacter()), attributes: attributes)
         let ctline = CTLineCreateWithAttributedString(attributedString)
         guard let runs = CTLineGetGlyphRuns(ctline) as? [CTRun] else {
             return (colorVertices, [], [])
         }
         let yOffset = ceil(lineDescent + lineLeading)
         let textColorSIMD = colorToSIMD(caretTextColor)
-        let baseX = lineOrigin.x + cellWidth * doublePosition * CGFloat(buffer.x)
 
         for run in runs {
             let runGlyphsCount = CTRunGetGlyphCount(run)
@@ -2166,9 +2256,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             var coreTextPositions = [CGPoint](repeating: .zero, count: runGlyphsCount)
             CTRunGetPositions(run, CFRange(), &coreTextPositions)
 
-            let firstCoreTextX = coreTextPositions.first?.x ?? 0
-            let xOffset = baseX - firstCoreTextX
-
             for i in 0..<runGlyphsCount {
                 let glyph = runGlyphs[i]
                 guard let entry = glyphEntry(for: scaledFont, glyph: glyph) else {
@@ -2178,14 +2265,17 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                     continue
                 }
                 let ctPos = coreTextPositions[i]
-                let basePos = CGPoint(x: ctPos.x + xOffset,
-                                      y: lineOrigin.y + yOffset + ctPos.y)
-                let pxX = basePos.x * scale + entry.bearing.x
-                let pxY = basePos.y * scale + entry.bearing.y
+                // Center the glyph under the cursor the same way as normal text so
+                // a full-width (CJK) character doesn't shift when the caret lands on it.
+                let fit = terminalView.glyphSlotFit(font: ctFont, glyph: glyph, columnWidth: max(1, Int(charData.width)))
+                let basePos = CGPoint(x: lineOrigin.x + cellWidth * doublePosition * CGFloat(buffer.x) + fit.dx * doublePosition,
+                                      y: lineOrigin.y + yOffset + ctPos.y + fit.dy)
+                let pxX = basePos.x * scale + entry.bearing.x * fit.scale
+                let pxY = basePos.y * scale + entry.bearing.y * fit.scale
                 let x0 = Float(pxX)
                 let y0 = Float(pxY)
-                let x1 = x0 + Float(entry.size.width)
-                let y1 = y0 + Float(entry.size.height)
+                let x1 = x0 + Float(entry.size.width * fit.scale)
+                let y1 = y0 + Float(entry.size.height * fit.scale)
 
                 let atlasSize = entry.atlasKind == .color ? colorAtlas.size : grayscaleAtlas.size
                 let u0 = Float(entry.region.x) / Float(atlasSize)
@@ -2735,7 +2825,30 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
     private static func candidateBundles() -> [Bundle] {
         var bundles: [Bundle] = []
         #if SWIFT_PACKAGE
-        bundles.append(Bundle.module)
+        // Deliberately not `Bundle.module`: SwiftPM's generated accessor for
+        // executable targets calls `fatalError` (aborting the whole process,
+        // not throwing) instead of returning nil when it can't locate
+        // `SwiftTerm_SwiftTerm.bundle`. Its only two candidates are
+        // `Bundle.main.bundleURL` (the .app's *root*, not `Contents/Resources`
+        // where a packaged .app actually puts SwiftPM resource bundles) and
+        // the build machine's absolute `.build/.../SwiftTerm_SwiftTerm.bundle`
+        // path baked into the binary at compile time. That means any app that
+        // bundles this package and ships the resource bundle correctly still
+        // crashes the instant Metal rendering is requested on a machine other
+        // than the one that built it. Probe for the same bundle name
+        // ourselves — mirroring the accessor's own main-bundle-relative
+        // lookup, plus the `Contents/Resources` location it misses — so a
+        // missing bundle falls through to the next candidate instead of
+        // aborting the process.
+        let bundleName = "SwiftTerm_SwiftTerm.bundle"
+        if let url = Bundle.main.resourceURL?.appendingPathComponent(bundleName),
+           let resourceBundle = Bundle(url: url) {
+            bundles.append(resourceBundle)
+        }
+        if let url = Bundle.main.bundleURL.appendingPathComponent(bundleName) as URL?,
+           let resourceBundle = Bundle(url: url) {
+            bundles.append(resourceBundle)
+        }
         #endif
         bundles.append(Bundle(for: MetalTerminalRenderer.self))
         bundles.append(Bundle.main)
