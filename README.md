@@ -1,5 +1,10 @@
 
-> **Note:** This is a fork maintained for the [Logos](https://github.com/PsychQuant/logos) project. The `logos-renderer-base` branch is pinned to upstream `v1.13.0` (last known-good stable release). Renderer modifications happen on derivative branches like `logos-renderer-frame-loop` and merge back here.
+> **Note:** This is a fork maintained for the [Logos](https://github.com/PsychQuant/logos) project. The `logos-renderer-base` branch tracks upstream `v1.15.0`. Renderer modifications happen on derivative branches like `logos-renderer-frame-loop` and merge back here.
+>
+> Updated from `v1.13.0` on 2026-08-01 to pick up two upstream fixes the fork had drifted past — it had branched at `8e7a1e1` (2026-03-27) and fallen 108 commits behind:
+>
+> - `c2fe63d` — macOS dictation / IME support in `NSTextInputClient` (upstream #501). Before this, the marked-text methods were stubs (`hasMarkedText()` hardcoded `false`), so multi-stage IMEs (bopomofo, pinyin, kana-kanji, hangul) had no visible preedit and backspace fell through to the PTY, deleting already-committed characters. See Logos #102.
+> - `ab99ba3` — centre full-width (CJK) glyphs in their cell instead of left-pinning them (upstream #578), which made CJK output read as if a space followed every character. See Logos #103.
 >
 > For the original library, see [migueldeicaza/SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
 
